@@ -16,6 +16,7 @@ import time
 import uuid
 
 from lifecycle import AlreadyRunning, Runtime, close_session, connect_service
+from orientation import active_display
 from usb_input import InputBridge
 
 log = logging.getLogger('iphone-mirror')
@@ -308,6 +309,7 @@ class Mirror:
         self.error = None
         self.session_id = None
         self.cleaning_up = False
+        self.display_changed = False
         self.window = None
         self.connected = False
         self.stage = 'window'
@@ -378,6 +380,43 @@ class Mirror:
                                   on_stop=self.stop, on_ready=self.ready)
         return ReceiverDecoder(player)
 
+    async def find_display(self, rsd):
+        """The lit panel, or None to stream display 1 as before."""
+        from pymobiledevice3.remote.core_device.device_info import DeviceInfoService
+        try:
+            async with asyncio.timeout(3):
+                async with DeviceInfoService(rsd) as info:
+                    return active_display(await info.get_display_info())
+        except Exception as error:
+            log.warning('Active display unavailable (%s)', type(error).__name__)
+            return None
+
+    async def follow_display(self, rsd, display_id):
+        """Restart on the other panel when a foldable is folded or unfolded."""
+        from pymobiledevice3.remote.core_device.device_info import DeviceInfoService
+        while True:
+            try:
+                async with DeviceInfoService(rsd) as info:
+                    # The phone pushes one snapshot now and one per display change.
+                    async for update in info.stream_invoke('com.apple.coredevice.feature.displayinfoupdates', {}):
+                        display = active_display(update)
+                        if display is None:
+                            continue  # The phone sleeps: stay on this panel.
+                        if display['displayId'] == display_id:
+                            if self.bridge.display is not None:
+                                await self.bridge.update_display(display)
+                            continue
+                        # Let the fold settle, then confirm it with a fresh reply.
+                        await asyncio.sleep(.5)
+                        display = await self.find_display(rsd)
+                        if display is not None and display['displayId'] != display_id:
+                            self.display_changed = True
+                            self.stop('display-changed')
+                            return
+            except Exception as error:
+                log.warning('Display updates failed (%s)', type(error).__name__)
+            await asyncio.sleep(2)
+
     async def capture(self, selected=None, rsd=None):
         from connection import select_connection, get_tunnel
         from pymobiledevice3.remote.core_device.display_service import DisplayService
@@ -398,6 +437,9 @@ class Mirror:
             tasks = []
             input_task = None
             try:
+                self.stage = 'display-selection'
+                display = await self.find_display(rsd)
+                display_id = display['displayId'] if display else 1
                 self.stage = 'display-service'
                 service = await connect_service(lambda: DisplayService(rsd))
                 raw, receiver_ip = open_media_receiver(service, (8*1024*1024,4*1024*1024))
@@ -406,7 +448,7 @@ class Mirror:
                 self.stage = 'video-request'
                 answer = await asyncio.wait_for(service.start_video_stream(
                     receiver_ip=receiver_ip, receiver_port=transport.port,
-                    sender_ip=rsd.service.address[0], display_id=1,
+                    sender_ip=rsd.service.address[0], display_id=display_id,
                     client_session_id=self.session_id, allow_rtcp_fb=False,
                     ltrp_enabled=False), 12)
                 sid = answer['connection']['options']['avcMediaStreamOptionClientSessionID']['uuid']
@@ -426,13 +468,15 @@ class Mirror:
                 await asyncio.wait_for(self.player_ready.wait(), 15)
                 self.stage = 'input-setup'
                 self.bridge = InputBridge(rsd, str(self.runtime.root/'mpv.sock'),
-                                          player_pid=self.player.player.pid)
+                                          player_pid=self.player.player.pid,
+                                          display=display if display and not display.get('primary') else None)
                 input_task = asyncio.create_task(self.bridge.run())
                 await asyncio.wait_for(self.bridge.ready.wait(), 12)
                 self.connected = True
                 self.connection_ready.set()
                 if self.window is not None:
                     await self.window.status('')
+                tasks.append(asyncio.create_task(self.follow_display(rsd, display_id)))
                 self.stage = 'streaming'
                 self.runtime.update('running', player_pid=self.player.player.pid)
                 while not self.stop_event.is_set():
@@ -542,15 +586,17 @@ class Mirror:
                         or self.window.player.poll() is not None):
                     break
                 image_failure = self.stage in ('image-check', 'image-mount')
+                switching, self.display_changed = self.display_changed, False
                 message = (self.error if image_failure or self.stage == 'tunnel' else
                            ('Disconnected from iPhone.' if self.connected else 'Cannot connect to iPhone.')
                            + '\nCheck the connection.\nUnlock your iPhone.')
                 self.runtime.update('disconnected' if self.connected else 'error', error=self.error)
                 try:
                     self.stop_event.clear()
-                    await self.window.status(message, ended=True)
+                    if not switching:
+                        await self.window.status(message, ended=True)
                     if (self.shutdown_event.is_set()
-                            or not await self.window.wait_retry(self.shutdown_event)
+                            or not (switching or await self.window.wait_retry(self.shutdown_event))
                             or self.shutdown_event.is_set()):
                         break
                 except (OSError, RuntimeError, TimeoutError, ValueError) as error:

@@ -28,6 +28,7 @@ The application owns video, input, and connection management. The plugin calls t
 
 - Direct HEVC playback in MPV with low-latency settings and a local cursor.
 - The window follows the phone's portrait and landscape orientation. In floating mode, it starts at a portrait size before connection, then follows the phone display ratio, with space for the toolbar. Hyprland handles resizing. After the size stops changing briefly, the mirror adjusts only the other dimension to fit the phone display. This applies to mouse and keyboard resize commands. No resize key bindings are added. In tiled mode, Hyprland controls the window size. Taps are remapped to the rotated picture.
+- On a foldable iPhone, the mirror shows the lit screen and sends touches to it. Folding or unfolding the phone reconnects to the other screen automatically.
 - Display-size metadata removes small encoder padding before rotation. If the metadata is unavailable or does not match the stream, the picture is not cropped.
 - Taps, drags, vertical wheel scrolling, and focused-window keyboard input over USB or Wi-Fi.
 - Centered Home and Spotlight buttons. Home uses a hardware-button event; Spotlight uses Command+Space. Neither uses a swipe.
