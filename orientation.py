@@ -84,6 +84,23 @@ def toolbar_ratio_for(height):
     return min(MAX_TOOLBAR_RATIO, TOOLBAR_HEIGHT_PX / height)
 
 
+# A panel's currentOrientation as the interface orientation with the same rotation.
+ORIENTATION_BY_DISPLAY = {'rot0': 1, 'rot90': 4, 'rot180': 2, 'rot270': 3}
+
+
+def active_display(info):
+    """The lit built-in panel, or None. A foldable lights one panel at a time."""
+    built_in = [d for d in info.get('displays', []) if not d.get('external')]
+    for display in built_in:
+        if display.get('active'):
+            return display
+    # The first reply after a mount can carry the backlight state alone.
+    for display in built_in:
+        if display.get('backlightState') not in (None, 'off'):
+            return display
+    return None
+
+
 def display_size_from(info, display_id=1):
     """Read pixel dimensions for the selected display from CoreDevice metadata."""
     if not isinstance(info, dict) or not isinstance(info.get('displays'), list):
@@ -101,12 +118,15 @@ def display_size_from(info, display_id=1):
     return None
 
 
-def phone_frame_crop(width, height, display_size):
+def phone_frame_crop(width, height, display_size, scaled=False):
     """Remove small encoder padding, only when display metadata establishes its size."""
     if display_size is not None and width > 0 and height > 0:
         active_w, active_h = display_size
         if width > height:
             active_w, active_h = active_h, active_w
+        if scaled and width < active_w:
+            # The encoder scaled a wide panel down to the frame's width.
+            active_w, active_h = width, round(active_h * width / active_w)
         # Do not crop scaled streams or a different display mode. HEVC padding
         # for this stream is less than one 64-pixel coding block on each axis.
         if 0 <= width - active_w < 64 and 0 <= height - active_h < 64:

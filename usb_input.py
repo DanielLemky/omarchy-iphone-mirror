@@ -13,6 +13,7 @@ import os
 import shutil
 import re
 import tomllib
+from functools import partial
 from pathlib import Path
 from pymobiledevice3.remote.core_device.hid_service import (
     UniversalHIDServiceService, TOUCHSCREEN_STATE_CONTACT, TOUCHSCREEN_STATE_RELEASE,
@@ -21,6 +22,7 @@ from pymobiledevice3.remote.core_device.hid_service import (
 from pymobiledevice3.remote.core_device.vnc_server import ASCII_TO_HID
 from pymobiledevice3.remote.core_device.pasteboard_service import PasteboardService
 from orientation import (
+    ORIENTATION_BY_DISPLAY,
     TOOLBAR_HEIGHT_PX, TOOLBAR_RATIO, MAX_TOOLBAR_RATIO, displayed_landscape,
     hid_from_displayed, scroll_hid_delta,
     display_size_from, fitted_geometry, phone_frame_crop, swapped_geometry,
@@ -170,8 +172,10 @@ def touch_position(mouse, dimensions, clamp=False, rotate=0):
     return (round(nx*65535), round(ny*65535))
 
 class InputBridge:
-    def __init__(self, rsd, socket_path, player_pid=None):
+    def __init__(self, rsd, socket_path, player_pid=None, display=None):
         self.rsd, self.socket_path = rsd, socket_path
+        # The streamed panel, only when it is not the primary one (a foldable's inner panel).
+        self.display = display
         self.player_pid = player_pid
         self.writer = None
         self.ready = asyncio.Event()
@@ -396,8 +400,30 @@ class InputBridge:
 
     async def ensure_hid(self):
         if self.hid is None:
-            self.hid = UniversalHIDServiceService(self.rsd)
-            await self.hid.connect()
+            hid = UniversalHIDServiceService(self.rsd)
+            await hid.connect()
+            if self.display is not None:
+                try:
+                    service_id = await self.touch_service_id(hid)
+                except BaseException:
+                    await hid.close()
+                    raise
+                hid.send_touchscreen = partial(hid.send_touchscreen, service_id=service_id)
+            self.hid = hid
+
+    async def touch_service_id(self, hid):
+        """Each panel of a foldable has its own touchscreen, matched by display UUID."""
+        for service in (await hid.list_connected_services()).get('connectedServices', []):
+            if service.get('displayUUID') == self.display.get('uniqueId') and '_ServiceID' in service:
+                return int(service['_ServiceID'])
+        raise RuntimeError('No touchscreen matches the streamed display')
+
+    async def update_display(self, display):
+        """Follow the inner panel's rotation, which SpringBoard's orientation does not describe."""
+        orientation = ORIENTATION_BY_DISPLAY.get(display.get('currentOrientation'), 1)
+        if orientation != self.device_orientation:
+            self.device_orientation = orientation
+            await self.apply_view()
 
     async def report_keys(self, desired):
         """Send modifier transitions before new keys, and release keys first.
@@ -439,6 +465,10 @@ class InputBridge:
                     self.reported_keys.clear()
 
     async def load_display_size(self):
+        if self.display is not None:
+            self.display_size = display_size_from({'displays': [self.display]}, self.display['displayId'])
+            self.device_orientation = ORIENTATION_BY_DISPLAY.get(self.display.get('currentOrientation'), 1)
+            return
         from pymobiledevice3.remote.core_device.device_info import DeviceInfoService
         try:
             async with asyncio.timeout(3):
@@ -453,7 +483,8 @@ class InputBridge:
             await self._apply_view(settled=settled)
 
     async def _apply_view(self, *, settled=False):
-        active_w, active_h, crop = phone_frame_crop(self.buffer_w, self.buffer_h, self.display_size)
+        active_w, active_h, crop = phone_frame_crop(self.buffer_w, self.buffer_h, self.display_size,
+                                                    scaled=self.display is not None)
         if crop != self._video_crop:
             await self.command('set_property', 'video-crop', crop)
             self._video_crop = crop
@@ -830,7 +861,8 @@ class InputBridge:
         # Preserve window-manager close requests instead of forwarding them.
         await self.command('define-section', 'usb-input', input_bindings(), 'force')
         await self.command('enable-section', 'usb-input', 'exclusive')
-        self.orientation_task = asyncio.create_task(self.orientation_loop())
+        if self.display is None:
+            self.orientation_task = asyncio.create_task(self.orientation_loop())
         self.theme_task = asyncio.create_task(self.theme_loop())
         self.ready.set()
         try:
